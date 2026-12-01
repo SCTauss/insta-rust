@@ -139,6 +139,10 @@ pub struct Vcpu {
     pending_io_in: Option<(u64, u64)>,
 }
 
+// SAFETY: WHP vCPU calls are not thread-affine when serialized via `&mut self`;
+// `CancelState` is already `Send + Sync` for async cancellation.
+unsafe impl Send for Vcpu {}
+
 impl Vcpu {
     /// Creates virtual processor `index` in `partition`.
     ///

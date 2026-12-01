@@ -16,6 +16,10 @@ pub struct Memory {
     size_bytes: usize,
 }
 
+// SAFETY: `Memory` exclusively owns its `VirtualAlloc` region; transferring it across
+// threads transfers sole ownership (shared `PartitionBacking` only accesses disjoint slices).
+unsafe impl Send for Memory {}
+
 impl Memory {
     /// Commits `size_bytes` of zeroed RAM; the size must be a non-zero page multiple.
     pub fn new(size_bytes: usize) -> Result<Self> {
@@ -53,14 +57,49 @@ impl Memory {
         Ok(())
     }
 
+    /// Writes `bytes` into a caller-owned disjoint slice `[slot_base..slot_base + slot_bytes]`.
+    ///
+    /// # Safety
+    /// The caller must guarantee exclusive mutable access to `[slot_base..slot_base + slot_bytes]`
+    /// and that `slot_base + slot_bytes <= self.size_bytes`.
+    pub(super) unsafe fn write_disjoint(
+        &self,
+        slot_base: u64,
+        slot_bytes: usize,
+        addr: GuestAddr,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let range = checked_slot_range(slot_base, slot_bytes, addr, bytes.len())?;
+        // SAFETY: caller guarantees disjoint, in-bounds exclusive access to this range.
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(range.start), bytes.len())
+        };
+        slice.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// Zeroes `len` bytes inside a caller-owned disjoint slice `[slot_base..slot_base + slot_bytes]`.
+    ///
+    /// # Safety
+    /// The caller must guarantee exclusive mutable access to `[slot_base..slot_base + slot_bytes]`
+    /// and that `slot_base + slot_bytes <= self.size_bytes`.
+    pub(super) unsafe fn zero_disjoint(
+        &self,
+        slot_base: u64,
+        slot_bytes: usize,
+        addr: GuestAddr,
+        len: usize,
+    ) -> Result<()> {
+        let range = checked_slot_range(slot_base, slot_bytes, addr, len)?;
+        // SAFETY: caller guarantees disjoint, in-bounds exclusive access to this range.
+        let slice =
+            unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().add(range.start), len) };
+        slice.fill(0);
+        Ok(())
+    }
+
     fn checked_range(&self, addr: GuestAddr, len: usize) -> Result<core::ops::Range<usize>> {
-        let err = Error::OutOfRange { addr: addr.0, len };
-        let start = usize::try_from(addr.0).map_err(|_| err.clone())?;
-        let end = start.checked_add(len).ok_or(err.clone())?;
-        if end > self.size_bytes {
-            return Err(err);
-        }
-        Ok(start..end)
+        checked_slot_range(0, self.size_bytes, addr, len)
     }
 
     fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -74,7 +113,25 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         // SAFETY: `ptr` came from `VirtualAlloc` with `MEM_RESERVE`; `MEM_RELEASE` requires
-        // size 0. The owning `Vm` drops its partition first, so WHP no longer maps it.
+        // size 0. The owning `Vm`/`PartitionBacking` drops its partition first, so WHP no longer maps it.
         let _ = unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
     }
+}
+
+fn checked_slot_range(
+    slot_base: u64,
+    slot_bytes: usize,
+    addr: GuestAddr,
+    len: usize,
+) -> Result<core::ops::Range<usize>> {
+    let err = Error::OutOfRange { addr: addr.0, len };
+    let local_start = usize::try_from(addr.0).map_err(|_| err.clone())?;
+    let local_end = local_start.checked_add(len).ok_or(err.clone())?;
+    if local_end > slot_bytes {
+        return Err(err);
+    }
+    let base = usize::try_from(slot_base).map_err(|_| err.clone())?;
+    let start = base.checked_add(local_start).ok_or(err.clone())?;
+    let end = base.checked_add(local_end).ok_or(err)?;
+    Ok(start..end)
 }

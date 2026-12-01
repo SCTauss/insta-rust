@@ -55,20 +55,31 @@ pub fn validate_ram_bytes(ram_bytes: usize) -> Result<()> {
     Ok(())
 }
 
-/// Writes identity-mapped 4-level page tables into guest RAM and returns matching long-mode regs.
-pub fn install(vm: &mut impl HypervisorBackend, ram_bytes: usize) -> Result<SpecialRegs> {
-    validate_ram_bytes(ram_bytes)?;
+/// Writes slot-isolated 4-level page tables mapping guest VA `0..slot_bytes` to GPA
+/// `slot_base..slot_base + slot_bytes`, and returns matching long-mode special registers.
+pub fn install_at(
+    vm: &mut impl HypervisorBackend,
+    slot_base: u64,
+    slot_bytes: usize,
+) -> Result<SpecialRegs> {
+    validate_ram_bytes(slot_bytes)?;
+    if !slot_base.is_multiple_of(HUGE_PAGE_BYTES as u64) {
+        return Err(Error::BadSize {
+            size_bytes: slot_bytes,
+        });
+    }
 
-    let pml4_entry = (PDPT_ADDR.0 | PTE_PRESENT | PTE_WRITABLE).to_le_bytes();
+    let pml4_entry = ((slot_base + PDPT_ADDR.0) | PTE_PRESENT | PTE_WRITABLE).to_le_bytes();
     vm.write(PML4_ADDR, &pml4_entry)?;
 
-    let pdpt_entry = (PD_ADDR.0 | PTE_PRESENT | PTE_WRITABLE).to_le_bytes();
+    let pdpt_entry = ((slot_base + PD_ADDR.0) | PTE_PRESENT | PTE_WRITABLE).to_le_bytes();
     vm.write(PDPT_ADDR, &pdpt_entry)?;
 
-    let huge_pages = ram_bytes / HUGE_PAGE_BYTES;
+    let huge_pages = slot_bytes / HUGE_PAGE_BYTES;
     let mut pd = [0u8; PAGE_SIZE];
     for i in 0..huge_pages {
-        let entry = ((i * HUGE_PAGE_BYTES) as u64) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+        let gpa = slot_base + (i * HUGE_PAGE_BYTES) as u64;
+        let entry = gpa | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
         let offset = i * size_of::<u64>();
         pd[offset..offset + size_of::<u64>()].copy_from_slice(&entry.to_le_bytes());
     }
@@ -83,7 +94,7 @@ pub fn install(vm: &mut impl HypervisorBackend, ram_bytes: usize) -> Result<Spec
         gs: data,
         ss: data,
         cr0: CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_PG,
-        cr3: PML4_ADDR.0,
+        cr3: slot_base + PML4_ADDR.0,
         cr4: CR4_PAE | CR4_OSFXSR | CR4_OSXMMEXCPT,
         efer: EFER_LME | EFER_LMA,
     })

@@ -246,3 +246,12 @@ pub trait HypervisorBackend: Sized {
     /// Runs the vCPU on the physical CPU until the next VM exit.
     fn run(&mut self) -> Result<VmExit>;
 }
+
+/// Isolated guest RAM slot + dedicated vCPU inside a multi-instance hypervisor partition.
+pub trait VmSlot: HypervisorBackend + Send + 'static {
+    /// Physical base address of this slot in guest physical memory.
+    fn slot_base(&self) -> u64;
+
+    /// Size of this slot's guest RAM in bytes.
+    fn slot_bytes(&self) -> usize;
+}

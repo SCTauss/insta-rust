@@ -121,6 +121,18 @@ fn trigger_hang() -> ! {
     }
 }
 
+#[inline(never)]
+fn trigger_tick() -> ! {
+    let mut seq = 0u64;
+    loop {
+        let _ = writeln!(PortWriter(STDOUT_PORT), "tick {seq}");
+        seq = seq.wrapping_add(1);
+        for _ in 0..50_000 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut buf = [0u8; 64];
@@ -130,6 +142,7 @@ pub extern "C" fn _start() -> ! {
         "div0" => trigger_div0(),
         "oob" => trigger_oob(),
         "hang" => trigger_hang(),
+        "tick" => trigger_tick(),
         _ => {
             let prev = BSS_COUNTER.fetch_add(1, Ordering::Relaxed);
             let sum: u64 = (1..=100).sum();

@@ -36,19 +36,29 @@ pub fn is_hypervisor_present() -> bool {
     queried.is_ok() && unsafe { cap.HypervisorPresent }.as_bool()
 }
 
-/// Owned, set-up WHP partition with a single virtual processor slot.
+/// Owned, set-up WHP partition with `processor_count` virtual processor slots.
 pub struct Partition {
     handle: WHV_PARTITION_HANDLE,
 }
 
+// SAFETY: WHP partition handles are process-global kernel handles, not thread-affine.
+unsafe impl Send for Partition {}
+
 impl Partition {
-    /// Creates a partition, sets its processor count to 1, and finalizes setup.
+    /// Creates a partition with 1 virtual processor and finalizes setup.
     pub fn new() -> Result<Self> {
+        Self::with_processors(1)
+    }
+
+    /// Creates a partition with `processor_count` virtual processors and finalizes setup.
+    pub fn with_processors(processor_count: u32) -> Result<Self> {
         // SAFETY: no preconditions; on success the returned handle is owned by `Self`.
         let handle = unsafe { WHvCreatePartition() }.map_err(failed("WHvCreatePartition"))?;
         let partition = Self { handle };
 
-        let prop = WHV_PARTITION_PROPERTY { ProcessorCount: 1 };
+        let prop = WHV_PARTITION_PROPERTY {
+            ProcessorCount: processor_count,
+        };
         // SAFETY: `handle` is a fresh, not-yet-set-up partition; `prop` outlives the call and
         // the size covers the `ProcessorCount` member WHP reads for this property code.
         unsafe {

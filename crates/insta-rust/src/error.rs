@@ -16,6 +16,8 @@ pub enum Error {
     BadSize { size_bytes: usize },
     /// A guest physical range falls outside mapped RAM.
     OutOfRange { addr: u64, len: usize },
+    /// Supervisor has no free instance slots remaining.
+    CapacityExhausted { max_instances: usize },
     /// Could not read a guest binary from disk.
     ReadFile { path: PathBuf, reason: String },
     /// The guest binary is not a valid 64-bit x86-64 ELF image.
@@ -41,6 +43,12 @@ impl fmt::Display for Error {
             }
             Self::OutOfRange { addr, len } => {
                 write!(f, "guest range {addr:#x}+{len:#x} is outside mapped RAM")
+            }
+            Self::CapacityExhausted { max_instances } => {
+                write!(
+                    f,
+                    "supervisor capacity exhausted ({max_instances} instances active)"
+                )
             }
             Self::ReadFile { path, reason } => {
                 write!(f, "failed to read {}: {reason}", path.display())

@@ -6,6 +6,7 @@ mod error;
 pub mod fault;
 mod io;
 mod loader;
+pub mod supervisor;
 mod watchdog;
 
 #[cfg(target_os = "windows")]
@@ -19,6 +20,7 @@ use backend::{HypervisorBackend, VmExit};
 
 pub use backend::{PAGE_SIZE, Regs};
 pub use error::{Error, Result};
+pub(crate) use io::MAX_CAPTURE_BYTES;
 pub use io::{INPUT_PORT, PANIC_PORT, STDOUT_PORT};
 pub use loader::ElfImage;
 
@@ -27,6 +29,8 @@ pub const DEFAULT_RAM_BYTES: usize = 16 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
 type ActiveVm = whp::Vm;
+#[cfg(target_os = "windows")]
+pub(crate) type ActiveSlot = whp::SlotVm;
 
 /// Configuration for booting a bare-metal guest [`Instance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,14 +102,7 @@ impl Instance {
         elf.validate_for_ram(config.ram_bytes, whp::paging::RESERVED_LOW_END)?;
 
         let mut vm = ActiveVm::create(config.ram_bytes)?;
-        let sregs = whp::paging::install(&mut vm, config.ram_bytes)?;
-        elf.load_into(&mut vm)?;
-        vm.set_special_regs(&sregs)?;
-        vm.set_regs(&Regs {
-            rip: elf.entry(),
-            rsp: whp::paging::INITIAL_STACK_TOP,
-            ..Regs::default()
-        })?;
+        boot_vm_at(&mut vm, elf, 0, config.ram_bytes)?;
         Ok(Self {
             vm,
             elf_bytes: elf.bytes().to_vec(),
@@ -120,108 +117,146 @@ impl Instance {
 
     /// Executes the guest on the physical CPU, feeding `input` over [`INPUT_PORT`].
     pub fn run_with_input(&mut self, input: &[u8]) -> Result<RunOutput> {
-        self.vm.clear_cancel();
-        let start = Instant::now();
-        let _timer = self
-            .timeout
-            .map(|d| watchdog::Timer::arm(d, self.vm.cancel_handle()));
-        let mut channel = io::Channel::new(input);
+        run_vm_loop(&mut self.vm, &self.elf_bytes, input, self.timeout, |_| {})
+    }
+}
 
-        loop {
-            match self.vm.run()? {
-                VmExit::IoOut {
-                    port,
-                    size_bytes,
-                    value,
-                } => {
-                    channel.write_port(port, size_bytes, value);
+pub(crate) fn reserved_low_end() -> u64 {
+    whp::paging::RESERVED_LOW_END
+}
+
+pub(crate) fn create_slot_pool(
+    max_instances: usize,
+    slot_ram_bytes: usize,
+) -> Result<Vec<ActiveSlot>> {
+    whp::create_slot_pool(max_instances, slot_ram_bytes)
+}
+
+pub(crate) fn boot_vm_at<V: HypervisorBackend>(
+    vm: &mut V,
+    elf: &ElfImage,
+    slot_base: u64,
+    slot_bytes: usize,
+) -> Result<()> {
+    let sregs = whp::paging::install_at(vm, slot_base, slot_bytes)?;
+    elf.load_into(vm)?;
+    vm.set_special_regs(&sregs)?;
+    vm.set_regs(&Regs {
+        rip: elf.entry(),
+        rsp: whp::paging::INITIAL_STACK_TOP,
+        ..Regs::default()
+    })
+}
+
+pub(crate) fn run_vm_loop<V: HypervisorBackend>(
+    vm: &mut V,
+    elf_bytes: &[u8],
+    input: &[u8],
+    timeout: Option<Duration>,
+    mut on_stdout_line: impl FnMut(&[u8]),
+) -> Result<RunOutput> {
+    vm.clear_cancel();
+    let start = Instant::now();
+    let timer = timeout.map(|d| watchdog::Timer::arm(d, vm.cancel_handle()));
+    let mut channel = io::Channel::new(input);
+
+    loop {
+        match vm.run()? {
+            VmExit::IoOut {
+                port,
+                size_bytes,
+                value,
+            } => {
+                channel.write_port(port, size_bytes, value);
+                if port == STDOUT_PORT && (value as u8) == b'\n' {
+                    on_stdout_line(channel.stdout());
                 }
-                VmExit::IoIn { port, size_bytes } => {
-                    let value = channel.read_port(port, size_bytes);
-                    self.vm.complete_io_in(size_bytes, value)?;
-                }
-                VmExit::Halt => {
-                    drop(_timer);
-                    let exit = if let Some(message) = channel.panic_message() {
-                        let regs = self.vm.regs()?;
-                        let location = fault::symbolize(&self.elf_bytes, regs.rip);
-                        ExitStatus::Faulted(fault::Report {
-                            reason: fault::Reason::GuestPanic { message },
-                            regs,
-                            location,
-                        })
-                    } else {
-                        ExitStatus::Halted
-                    };
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit,
-                    });
-                }
-                VmExit::Exception {
-                    vector,
-                    error_code,
-                    faulting_addr,
-                } => {
-                    drop(_timer);
-                    let regs = self.vm.regs()?;
-                    let location = fault::symbolize(&self.elf_bytes, regs.rip);
-                    let reason = fault::classify_exception(vector, error_code, faulting_addr);
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit: ExitStatus::Faulted(fault::Report {
-                            reason,
-                            regs,
-                            location,
-                        }),
-                    });
-                }
-                VmExit::MemoryFault { gpa, gva } => {
-                    drop(_timer);
-                    let regs = self.vm.regs()?;
-                    let location = fault::symbolize(&self.elf_bytes, regs.rip);
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit: ExitStatus::Faulted(fault::Report {
-                            reason: fault::Reason::MemoryFault { gpa, gva },
-                            regs,
-                            location,
-                        }),
-                    });
-                }
-                VmExit::TripleFault => {
-                    drop(_timer);
-                    let regs = self.vm.regs()?;
-                    let location = fault::symbolize(&self.elf_bytes, regs.rip);
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit: ExitStatus::Faulted(fault::Report {
-                            reason: fault::Reason::TripleFault,
-                            regs,
-                            location,
-                        }),
-                    });
-                }
-                VmExit::Canceled => {
-                    drop(_timer);
-                    let regs = self.vm.regs()?;
-                    let location = fault::symbolize(&self.elf_bytes, regs.rip);
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit: ExitStatus::TimedOut {
-                            elapsed: start.elapsed(),
-                            regs,
-                            location,
-                        },
-                    });
-                }
-                VmExit::Unhandled { code } => {
-                    drop(_timer);
-                    return Ok(RunOutput {
-                        stdout: channel.into_stdout(),
-                        exit: ExitStatus::Unhandled { code },
-                    });
-                }
+            }
+            VmExit::IoIn { port, size_bytes } => {
+                let value = channel.read_port(port, size_bytes);
+                vm.complete_io_in(size_bytes, value)?;
+            }
+            VmExit::Halt => {
+                drop(timer);
+                let exit = if let Some(message) = channel.panic_message() {
+                    let regs = vm.regs()?;
+                    let location = fault::symbolize(elf_bytes, regs.rip);
+                    ExitStatus::Faulted(fault::Report {
+                        reason: fault::Reason::GuestPanic { message },
+                        regs,
+                        location,
+                    })
+                } else {
+                    ExitStatus::Halted
+                };
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit,
+                });
+            }
+            VmExit::Exception {
+                vector,
+                error_code,
+                faulting_addr,
+            } => {
+                drop(timer);
+                let regs = vm.regs()?;
+                let location = fault::symbolize(elf_bytes, regs.rip);
+                let reason = fault::classify_exception(vector, error_code, faulting_addr);
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit: ExitStatus::Faulted(fault::Report {
+                        reason,
+                        regs,
+                        location,
+                    }),
+                });
+            }
+            VmExit::MemoryFault { gpa, gva } => {
+                drop(timer);
+                let regs = vm.regs()?;
+                let location = fault::symbolize(elf_bytes, regs.rip);
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit: ExitStatus::Faulted(fault::Report {
+                        reason: fault::Reason::MemoryFault { gpa, gva },
+                        regs,
+                        location,
+                    }),
+                });
+            }
+            VmExit::TripleFault => {
+                drop(timer);
+                let regs = vm.regs()?;
+                let location = fault::symbolize(elf_bytes, regs.rip);
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit: ExitStatus::Faulted(fault::Report {
+                        reason: fault::Reason::TripleFault,
+                        regs,
+                        location,
+                    }),
+                });
+            }
+            VmExit::Canceled => {
+                drop(timer);
+                let regs = vm.regs()?;
+                let location = fault::symbolize(elf_bytes, regs.rip);
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit: ExitStatus::TimedOut {
+                        elapsed: start.elapsed(),
+                        regs,
+                        location,
+                    },
+                });
+            }
+            VmExit::Unhandled { code } => {
+                drop(timer);
+                return Ok(RunOutput {
+                    stdout: channel.into_stdout(),
+                    exit: ExitStatus::Unhandled { code },
+                });
             }
         }
     }

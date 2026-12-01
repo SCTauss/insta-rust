@@ -10,7 +10,7 @@ pub const PANIC_PORT: u16 = 0x3F9;
 pub const INPUT_PORT: u16 = 0x3FA;
 
 /// Maximum bytes buffered per output/panic stream to bound host memory on runaway guests.
-const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 /// Accumulates host-captured output/panic streams and serves input bytes to a guest.
 #[derive(Debug, Default)]
@@ -69,6 +69,11 @@ impl Channel {
             return None;
         }
         Some(String::from_utf8_lossy(&self.panic).trim().to_string())
+    }
+
+    /// Borrows all bytes captured from [`STDOUT_PORT`] so far.
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
     }
 
     /// Returns all bytes captured from [`STDOUT_PORT`].
