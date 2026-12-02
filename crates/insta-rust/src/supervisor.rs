@@ -125,7 +125,7 @@ struct ManagedInstance {
 pub struct Supervisor {
     max_instances: usize,
     slot_ram_bytes: usize,
-    free_slots: Vec<crate::ActiveSlot>,
+    free_slots: Arc<Mutex<Vec<crate::ActiveSlot>>>,
     instances: HashMap<InstanceId, ManagedInstance>,
     next_id: usize,
 }
@@ -133,7 +133,10 @@ pub struct Supervisor {
 impl Supervisor {
     /// Allocates a multi-vCPU WHP partition with `config.max_instances` isolated RAM slots.
     pub fn new(config: Config) -> Result<Self> {
-        let free_slots = crate::create_slot_pool(config.max_instances, config.slot_ram_bytes)?;
+        let free_slots = Arc::new(Mutex::new(crate::create_slot_pool(
+            config.max_instances,
+            config.slot_ram_bytes,
+        )?));
         Ok(Self {
             max_instances: config.max_instances,
             slot_ram_bytes: config.slot_ram_bytes,
@@ -147,9 +150,14 @@ impl Supervisor {
     pub fn spawn(&mut self, spec: InstanceSpec) -> Result<InstanceId> {
         spec.elf
             .validate_for_ram(self.slot_ram_bytes, crate::reserved_low_end())?;
-        let slot = self.free_slots.pop().ok_or(Error::CapacityExhausted {
-            max_instances: self.max_instances,
-        })?;
+        let slot = self
+            .free_slots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .ok_or(Error::CapacityExhausted {
+                max_instances: self.max_instances,
+            })?;
 
         let id = InstanceId(self.next_id);
         self.next_id += 1;
@@ -166,8 +174,9 @@ impl Supervisor {
 
         let worker_shared = Arc::clone(&shared);
         let worker_stop = Arc::clone(&stop_requested);
+        let worker_pool = Arc::clone(&self.free_slots);
         let worker = thread::spawn(move || {
-            run_supervised_worker(slot, spec, worker_shared, worker_stop);
+            run_supervised_worker(slot, spec, worker_shared, worker_stop, worker_pool);
         });
 
         self.instances.insert(
@@ -205,7 +214,7 @@ impl Supervisor {
     /// Signals `id` to stop cleanly and cancels any running vCPU execution.
     pub fn stop(&self, id: InstanceId) {
         if let Some(inst) = self.instances.get(&id) {
-            inst.stop_requested.store(true, Ordering::Release);
+            inst.stop_requested.store(true, Ordering::SeqCst);
             inst.cancel.cancel();
         }
     }
@@ -227,7 +236,7 @@ impl Supervisor {
     /// Stops all running instances and waits for every worker thread to exit.
     pub fn shutdown(&mut self) {
         for inst in self.instances.values() {
-            inst.stop_requested.store(true, Ordering::Release);
+            inst.stop_requested.store(true, Ordering::SeqCst);
             inst.cancel.cancel();
         }
         for inst in self.instances.values_mut() {
@@ -249,13 +258,14 @@ fn run_supervised_worker(
     spec: InstanceSpec,
     shared: Arc<Mutex<Snapshot>>,
     stop_requested: Arc<AtomicBool>,
+    free_slots: Arc<Mutex<Vec<crate::ActiveSlot>>>,
 ) {
     let slot_base = slot.slot_base();
     let slot_bytes = slot.slot_bytes();
     let mut restart_times: VecDeque<Instant> = VecDeque::new();
 
     loop {
-        if stop_requested.load(Ordering::Acquire) {
+        if stop_requested.load(Ordering::SeqCst) {
             shared.lock().unwrap_or_else(PoisonError::into_inner).status = Status::Stopped;
             break;
         }
@@ -273,6 +283,7 @@ fn run_supervised_worker(
             spec.elf.bytes(),
             &spec.input,
             spec.timeout,
+            Some(&stop_requested),
             |live_stdout| {
                 if live_stdout.len() > streamed_len {
                     let delta = &live_stdout[streamed_len..];
@@ -305,7 +316,7 @@ fn run_supervised_worker(
             snap.last_exit = Some(output.exit.clone());
         }
 
-        if stop_requested.load(Ordering::Acquire) {
+        if stop_requested.load(Ordering::SeqCst) {
             shared.lock().unwrap_or_else(PoisonError::into_inner).status = Status::Stopped;
             break;
         }
@@ -340,6 +351,11 @@ fn run_supervised_worker(
             }
         }
     }
+
+    free_slots
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(slot);
 }
 
 fn reset_and_load_slot(

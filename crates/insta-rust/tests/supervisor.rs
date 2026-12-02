@@ -196,3 +196,49 @@ fn enforces_capacity_limit() {
 
     sup.shutdown();
 }
+
+#[test]
+fn reclaims_slots_after_completion() {
+    let _guard = lock_supervisor();
+    let elf = load_guest_basic();
+    let mut sup = Supervisor::new(SupervisorConfig {
+        max_instances: 1,
+        ..SupervisorConfig::default()
+    })
+    .expect("create supervisor");
+
+    for _ in 0..4 {
+        let id = sup
+            .spawn(InstanceSpec::one_shot(elf.clone()))
+            .expect("reclaimed slot must allow new spawn");
+        let snap = sup.wait(id).expect("wait instance");
+        assert_eq!(snap.status, Status::Stopped);
+        assert_eq!(snap.runs_completed, 1);
+    }
+}
+
+#[test]
+fn stops_immediately_after_spawn_without_hanging() {
+    let _guard = lock_supervisor();
+    let elf = load_guest_basic();
+    let mut sup = Supervisor::new(SupervisorConfig {
+        max_instances: 1,
+        ..SupervisorConfig::default()
+    })
+    .expect("create supervisor");
+
+    let started = Instant::now();
+    for _ in 0..15 {
+        let mut spec = InstanceSpec::persistent(elf.clone());
+        spec.input = b"hang".to_vec();
+        let id = sup.spawn(spec).expect("spawn hang guest");
+        sup.stop(id);
+        let snap = sup.wait(id).expect("wait stopped guest");
+        assert_eq!(snap.status, Status::Stopped);
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stop race caused hang: {:?}",
+        started.elapsed()
+    );
+}

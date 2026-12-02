@@ -14,6 +14,7 @@ mod watchdog;
 mod whp;
 
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use backend::{HypervisorBackend, VmExit};
@@ -117,7 +118,14 @@ impl Instance {
 
     /// Executes the guest on the physical CPU, feeding `input` over [`INPUT_PORT`].
     pub fn run_with_input(&mut self, input: &[u8]) -> Result<RunOutput> {
-        run_vm_loop(&mut self.vm, &self.elf_bytes, input, self.timeout, |_| {})
+        run_vm_loop(
+            &mut self.vm,
+            &self.elf_bytes,
+            input,
+            self.timeout,
+            None,
+            |_| {},
+        )
     }
 }
 
@@ -153,9 +161,16 @@ pub(crate) fn run_vm_loop<V: HypervisorBackend>(
     elf_bytes: &[u8],
     input: &[u8],
     timeout: Option<Duration>,
+    stop_requested: Option<&AtomicBool>,
     mut on_stdout_line: impl FnMut(&[u8]),
 ) -> Result<RunOutput> {
     vm.clear_cancel();
+    if stop_requested.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        return Ok(RunOutput {
+            stdout: Vec::new(),
+            exit: ExitStatus::Halted,
+        });
+    }
     let start = Instant::now();
     let timer = timeout.map(|d| watchdog::Timer::arm(d, vm.cancel_handle()));
     let mut channel = io::Channel::new(input);
@@ -168,7 +183,8 @@ pub(crate) fn run_vm_loop<V: HypervisorBackend>(
                 value,
             } => {
                 channel.write_port(port, size_bytes, value);
-                if port == STDOUT_PORT && (value as u8) == b'\n' {
+                let len = usize::from(size_bytes).min(size_of::<u32>());
+                if port == STDOUT_PORT && value.to_le_bytes()[..len].contains(&b'\n') {
                     on_stdout_line(channel.stdout());
                 }
             }
