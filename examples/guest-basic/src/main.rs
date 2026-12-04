@@ -11,6 +11,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const STDOUT_PORT: u16 = 0x3F8;
 const PANIC_PORT: u16 = 0x3F9;
 const INPUT_PORT: u16 = 0x3FA;
+const STATE_OUT_PORT: u16 = 0x3FB;
+const STATE_IN_PORT: u16 = 0x3FC;
+const HANDOFF_SIGNAL_PORT: u16 = 0x3FD;
+const STATE_VERSION: u32 = 1;
 
 /// Lives in `.bss`; starting at 0 verifies host ELF `.bss` zeroing.
 static BSS_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -40,14 +44,28 @@ impl Write for PortWriter {
     }
 }
 
-fn read_input_byte() -> u8 {
+fn read_port_u8(port: u16) -> u8 {
     let val: u8;
-    // SAFETY: `INPUT_PORT` is the host-intercepted guest input I/O port (`0` on EOF).
+    // SAFETY: `port` is a host-intercepted guest input/signal I/O port.
     unsafe {
         asm!(
             "in al, dx",
-            in("dx") INPUT_PORT,
+            in("dx") port,
             out("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+fn read_port_u32(port: u16) -> u32 {
+    let val: u32;
+    // SAFETY: `port` is a host-intercepted 32-bit guest input I/O port.
+    unsafe {
+        asm!(
+            "in eax, dx",
+            in("dx") port,
+            out("eax") val,
             options(nomem, nostack, preserves_flags),
         );
     }
@@ -57,7 +75,7 @@ fn read_input_byte() -> u8 {
 fn read_command(buf: &mut [u8; 64]) -> &str {
     let mut len = 0;
     while len < buf.len() {
-        let b = read_input_byte();
+        let b = read_port_u8(INPUT_PORT);
         if b == 0 {
             break;
         }
@@ -133,6 +151,40 @@ fn trigger_tick() -> ! {
     }
 }
 
+#[inline(never)]
+fn trigger_stateful() -> ! {
+    let mut counter: u64 = 0;
+    let total_len = read_port_u32(STATE_IN_PORT);
+    if total_len == 12 {
+        let version = read_port_u32(STATE_IN_PORT);
+        let mut raw = [0u8; 8];
+        for slot in &mut raw {
+            *slot = read_port_u8(STATE_IN_PORT);
+        }
+        if version == STATE_VERSION {
+            counter = u64::from_le_bytes(raw);
+        }
+    }
+
+    loop {
+        counter = counter.wrapping_add(1);
+        let _ = writeln!(PortWriter(STDOUT_PORT), "state v1 counter={counter}");
+        for _ in 0..50_000 {
+            core::hint::spin_loop();
+        }
+        if read_port_u8(HANDOFF_SIGNAL_PORT) != 0 {
+            let state_writer = PortWriter(STATE_OUT_PORT);
+            for b in STATE_VERSION.to_le_bytes() {
+                state_writer.write_byte(b);
+            }
+            for b in counter.to_le_bytes() {
+                state_writer.write_byte(b);
+            }
+            halt_forever();
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut buf = [0u8; 64];
@@ -143,6 +195,7 @@ pub extern "C" fn _start() -> ! {
         "oob" => trigger_oob(),
         "hang" => trigger_hang(),
         "tick" => trigger_tick(),
+        "stateful" => trigger_stateful(),
         _ => {
             let prev = BSS_COUNTER.fetch_add(1, Ordering::Relaxed);
             let sum: u64 = (1..=100).sum();

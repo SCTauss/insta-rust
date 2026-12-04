@@ -6,6 +6,7 @@ mod error;
 pub mod fault;
 mod io;
 mod loader;
+pub mod reload;
 pub mod supervisor;
 mod watchdog;
 
@@ -14,15 +15,19 @@ mod watchdog;
 mod whp;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use backend::{HypervisorBackend, VmExit};
+use backend::{GuestAddr, HypervisorBackend, VmExit};
 
 pub use backend::{PAGE_SIZE, Regs};
 pub use error::{Error, Result};
 pub(crate) use io::MAX_CAPTURE_BYTES;
-pub use io::{INPUT_PORT, PANIC_PORT, STDOUT_PORT};
+pub use io::{
+    HANDOFF_SIGNAL_PORT, INPUT_PORT, PANIC_PORT, STATE_IN_PORT, STATE_OUT_PORT, STDOUT_PORT,
+    StateBlob,
+};
 pub use loader::ElfImage;
 
 /// Default guest RAM allocation (16 MiB).
@@ -156,24 +161,64 @@ pub(crate) fn boot_vm_at<V: HypervisorBackend>(
     })
 }
 
+pub(crate) fn fast_reset_and_boot<V: HypervisorBackend>(
+    vm: &mut V,
+    elf: &ElfImage,
+    slot_base: u64,
+    slot_bytes: usize,
+) -> Result<()> {
+    // Zero only the 3-page identity tables (0x1000..0x4000) and top 64 KiB of stack
+    // rather than wiping multi-megabyte RAM on every hot swap.
+    vm.zero(whp::paging::PML4_ADDR, 3 * PAGE_SIZE)?;
+    vm.zero(GuestAddr(0x001F_0000), 64 * 1024)?;
+    boot_vm_at(vm, elf, slot_base, slot_bytes)
+}
+
 pub(crate) fn run_vm_loop<V: HypervisorBackend>(
     vm: &mut V,
     elf_bytes: &[u8],
     input: &[u8],
     timeout: Option<Duration>,
     stop_requested: Option<&AtomicBool>,
-    mut on_stdout_line: impl FnMut(&[u8]),
+    on_stdout_line: impl FnMut(&[u8]),
 ) -> Result<RunOutput> {
+    let (output, _) = run_vm_loop_with_handoff(
+        vm,
+        elf_bytes,
+        input,
+        timeout,
+        stop_requested,
+        None,
+        None,
+        on_stdout_line,
+    )?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_vm_loop_with_handoff<V: HypervisorBackend>(
+    vm: &mut V,
+    elf_bytes: &[u8],
+    input: &[u8],
+    timeout: Option<Duration>,
+    stop_requested: Option<&AtomicBool>,
+    state_in: Option<&StateBlob>,
+    handoff_requested: Option<Arc<AtomicBool>>,
+    mut on_stdout_line: impl FnMut(&[u8]),
+) -> Result<(RunOutput, Option<StateBlob>)> {
     vm.clear_cancel();
     if stop_requested.is_some_and(|s| s.load(Ordering::SeqCst)) {
-        return Ok(RunOutput {
-            stdout: Vec::new(),
-            exit: ExitStatus::Halted,
-        });
+        return Ok((
+            RunOutput {
+                stdout: Vec::new(),
+                exit: ExitStatus::Halted,
+            },
+            None,
+        ));
     }
     let start = Instant::now();
     let timer = timeout.map(|d| watchdog::Timer::arm(d, vm.cancel_handle()));
-    let mut channel = io::Channel::new(input);
+    let mut channel = io::Channel::with_handoff(input, state_in, handoff_requested);
 
     loop {
         match vm.run()? {
@@ -194,6 +239,7 @@ pub(crate) fn run_vm_loop<V: HypervisorBackend>(
             }
             VmExit::Halt => {
                 drop(timer);
+                let state_out = channel.exported_state();
                 let exit = if let Some(message) = channel.panic_message() {
                     let regs = vm.regs()?;
                     let location = fault::symbolize(elf_bytes, regs.rip);
@@ -205,10 +251,13 @@ pub(crate) fn run_vm_loop<V: HypervisorBackend>(
                 } else {
                     ExitStatus::Halted
                 };
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit,
-                });
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit,
+                    },
+                    state_out,
+                ));
             }
             VmExit::Exception {
                 vector,
@@ -219,60 +268,75 @@ pub(crate) fn run_vm_loop<V: HypervisorBackend>(
                 let regs = vm.regs()?;
                 let location = fault::symbolize(elf_bytes, regs.rip);
                 let reason = fault::classify_exception(vector, error_code, faulting_addr);
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit: ExitStatus::Faulted(fault::Report {
-                        reason,
-                        regs,
-                        location,
-                    }),
-                });
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit: ExitStatus::Faulted(fault::Report {
+                            reason,
+                            regs,
+                            location,
+                        }),
+                    },
+                    None,
+                ));
             }
             VmExit::MemoryFault { gpa, gva } => {
                 drop(timer);
                 let regs = vm.regs()?;
                 let location = fault::symbolize(elf_bytes, regs.rip);
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit: ExitStatus::Faulted(fault::Report {
-                        reason: fault::Reason::MemoryFault { gpa, gva },
-                        regs,
-                        location,
-                    }),
-                });
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit: ExitStatus::Faulted(fault::Report {
+                            reason: fault::Reason::MemoryFault { gpa, gva },
+                            regs,
+                            location,
+                        }),
+                    },
+                    None,
+                ));
             }
             VmExit::TripleFault => {
                 drop(timer);
                 let regs = vm.regs()?;
                 let location = fault::symbolize(elf_bytes, regs.rip);
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit: ExitStatus::Faulted(fault::Report {
-                        reason: fault::Reason::TripleFault,
-                        regs,
-                        location,
-                    }),
-                });
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit: ExitStatus::Faulted(fault::Report {
+                            reason: fault::Reason::TripleFault,
+                            regs,
+                            location,
+                        }),
+                    },
+                    None,
+                ));
             }
             VmExit::Canceled => {
                 drop(timer);
                 let regs = vm.regs()?;
                 let location = fault::symbolize(elf_bytes, regs.rip);
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit: ExitStatus::TimedOut {
-                        elapsed: start.elapsed(),
-                        regs,
-                        location,
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit: ExitStatus::TimedOut {
+                            elapsed: start.elapsed(),
+                            regs,
+                            location,
+                        },
                     },
-                });
+                    None,
+                ));
             }
             VmExit::Unhandled { code } => {
                 drop(timer);
-                return Ok(RunOutput {
-                    stdout: channel.into_stdout(),
-                    exit: ExitStatus::Unhandled { code },
-                });
+                return Ok((
+                    RunOutput {
+                        stdout: channel.into_stdout(),
+                        exit: ExitStatus::Unhandled { code },
+                    },
+                    None,
+                ));
             }
         }
     }

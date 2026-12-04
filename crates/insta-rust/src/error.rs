@@ -22,6 +22,8 @@ pub enum Error {
     ReadFile { path: PathBuf, reason: String },
     /// The guest binary is not a valid 64-bit x86-64 ELF image.
     InvalidElf { reason: String },
+    /// Filesystem watcher setup failed.
+    Watch { reason: String },
 }
 
 /// Result alias using [`Error`].
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
                 write!(f, "failed to read {}: {reason}", path.display())
             }
             Self::InvalidElf { reason } => write!(f, "invalid guest ELF: {reason}"),
+            Self::Watch { reason } => write!(f, "file watcher failed: {reason}"),
         }
     }
 }
